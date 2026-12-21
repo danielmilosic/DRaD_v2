@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import importlib
 
-_MODULES = {"psp": "psp", "solo": "solo", "stereo_a": "stereo_a", "omni": "omni", "maven": "maven"}
+_MODULES = {"psp": "psp", "solo": "solo", "stereo_a": "stereo_a", "omni": "omni", "maven": "maven",
+            "ace": "ace", "wind": "wind", "stereo_b": "stereo_b", "dscovr": "dscovr", "solar_1": "solar_1"}
 
 
 def names() -> list[str]:

@@ -60,8 +60,8 @@ def spacecraft_ID(ID, ID_number=False):
         str or int: Spacecraft name or ID number.
     """
     df = pd.DataFrame({
-        'ID': ['PSP', 'SolO', 'BepiC', 'STEREO-A', 'STEREO-B', 'OMNI', 'MAVEN']
-    }, index=[1, 2, 3, 4, 5, 6, 7])
+        'ID': ['PSP', 'SolO', 'BepiC', 'STEREO-A', 'STEREO-B', 'OMNI', 'MAVEN', 'ACE', 'DSCOVR', 'SOLAR_1', 'WIND']
+    }, index=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 
     if isinstance(ID, pd.DataFrame):
         # Check if DataFrame is empty

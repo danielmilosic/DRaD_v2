@@ -18,7 +18,10 @@ Instruments (electron PAD products):
     solo      SWA/EAS        eas-padc (L2, falls back to L1)
     stereo_a  IMPACT/SWEA    pad (L1)
     maven     SWEA           L2 svypad
-omni has no electron data and is not supported.
+    stereo_b  IMPACT/SWEA    pad (L2), data end 2014-09
+    wind      3DP EESA-Low   elpd
+Not supported: omni, dscovr (no electron data), solar_1 (no electron PAD product used here),
+ace (SWEPAM-E pitch angles are ASCII files at one energy, not CDF).
 
 CDF variable names are matched by candidate lists and then by name patterns; the names actually
 used are stored in the file metadata. Check them once per spacecraft (see PadSpec.*_vars).
@@ -81,6 +84,12 @@ SPECS = {
                      time_vars=("epoch", "Epoch"), flux_vars=("diff_en_fluxes",),
                      energy_vars=("energy",), pa_vars=("pa", "pa_bins"),
                      file_filter=r"svypad", notes="L2 survey PAD, differential energy flux"),
+    "stereo_b": PadSpec("stereo_b", "IMPACT/SWEA", "2007-01", "behind/l2/impact/swea_pad",
+                        flux_vars=("PAD_Data", "PAD"), energy_vars=("Energy", "ENERGY"),
+                        pa_vars=("PitchAngle", "PITCH_ANGLE", "PA"), notes="L2 PAD"),
+    "wind": PadSpec("wind", "3DP/EESA-L", "1995-01", "pad",
+                    flux_vars=("FLUX",), energy_vars=("ENERGY",), pa_vars=("PANGLE",),
+                    flux_axes=("energy", "pitch_angle"), notes="3DP elpd, electron number flux"),
 }
 
 
@@ -127,7 +136,9 @@ def _download_maven(sc, spec: PadSpec, start, end) -> None:
     out_dir = sc.root / spec.raw_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     days = pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
+    done = 0
     for (year, month), group in pd.Series(days, index=days).groupby([days.year, days.month]):
+        log.info("maven PAD: looking for files of %d-%02d", year, month)
         url = f"{base}{year}/{month:02d}/"
         resp = requests.get(url, timeout=60)
         if resp.status_code != 200:
@@ -140,26 +151,31 @@ def _download_maven(sc, spec: PadSpec, start, end) -> None:
             if href.endswith(".cdf") and "svypad" in href and m:
                 latest[m.group(1)] = max(href, latest.get(m.group(1), ""))
         for day in group.index:
+            done += 1
             key = day.strftime("%Y%m%d")
             dest = out_dir / latest.get(key, "")
             if key not in latest or (dest.exists() and dest.stat().st_size > 0):
                 continue
-            log.info("downloading %s", latest[key])
+            log.info("  [day %d/%d] downloading %s ...", done, len(days), latest[key])
             _download_file(url + latest[key], dest)
 
 
-def _download_stereo_a(sc, spec: PadSpec, start, end) -> None:
-    """Download STEREO-A L2 SWEA PAD CDF files directly from SPDF."""
+def _download_stereo(sc, spec: PadSpec, start, end, probe="ahead") -> None:
+    """Download STEREO L2 SWEA PAD CDF files directly from SPDF."""
     import requests
     from urllib.parse import urljoin
     from bs4 import BeautifulSoup
 
-    base = "https://spdf.gsfc.nasa.gov/pub/data/stereo/ahead/l2/impact/swea/pad/"
+    from .spacecraft._common import fetch
+
+    base = f"https://spdf.gsfc.nasa.gov/pub/data/stereo/{probe}/l2/impact/swea/pad/"
     out_dir = sc.root / spec.raw_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    todo = []
     for year in range(start.year, (end - pd.Timedelta(nanoseconds=1)).year + 1):
         url = f"{base}{year}/"
+        log.info("%s PAD: looking for files of %d", sc.name, year)
         resp = requests.get(url, timeout=60)
         resp.raise_for_status()
 
@@ -178,18 +194,9 @@ def _download_stereo_a(sc, spec: PadSpec, start, end) -> None:
             if not (start.normalize() <= day < end.normalize()):
                 continue
 
-            filename = os.path.basename(href)
-            dest = out_dir / filename
+            todo.append((urljoin(url, href), out_dir / os.path.basename(href)))
 
-            if dest.exists() and dest.stat().st_size > 0:
-                continue
-
-            file_url = urljoin(url, href)
-            log.info("Downloading STEREO-A SWEA PAD: %s", file_url)
-
-            r = requests.get(file_url, timeout=120)
-            r.raise_for_status()
-            dest.write_bytes(r.content)
+    fetch(todo, f"{sc.name} PAD")
 
 
 def download(sc, month) -> None:
@@ -198,6 +205,7 @@ def download(sc, month) -> None:
     spec = SPECS[sc.name]
     start, end = parse_timeframe(month)
     tr = [fmt(start), fmt(end)]
+    log.info("%s %s: downloading electron PAD", sc.name, month)
     if sc.name == "psp":
         pyspedas.projects.psp.spe(trange=tr, datatype="spe_sf0_pad", level="l3", get_support_data=True,
                                   downloadonly=True)
@@ -211,9 +219,16 @@ def download(sc, month) -> None:
         # L2 files land inside swa/science/l2, which the plasma finder walks recursively -> move them.
         _relocate(files, sc.root / spec.raw_dir)
     elif sc.name == "stereo_a":
-        _download_stereo_a(sc, spec, start, end)
+        _download_stereo(sc, spec, start, end)
+    elif sc.name == "stereo_b":
+        _download_stereo(sc, spec, start, end, probe="behind")
+    elif sc.name == "wind":
+        from .spacecraft._common import download_spdf
+
+        download_spdf("wind/3dp/3dp_elpd", sc.root / spec.raw_dir, start, end)
     elif sc.name == "maven":
         _download_maven(sc, spec, start, end)
+    log.info("%s %s: PAD download step finished", sc.name, month)
 
 
 def find_raw(sc, month) -> list[str]:
@@ -380,6 +395,18 @@ def _read_solo_l1_pad(cdf, names):
     )
 
 
+def _to_times(values, kind: str) -> pd.DatetimeIndex:
+    """CDF_EPOCH / TT2000 variables, or plain numbers holding Unix seconds (Wind 3DP elpd)."""
+    if kind in _TIME_TYPES:
+        return cu.to_datetime_index(values, _TIME_TYPES[kind])
+    sec = np.array(values, dtype=float).ravel()
+    sec[~((sec > 0) & (sec < 1e10))] = np.nan                  # fill values -> NaT
+    good = sec[np.isfinite(sec)]
+    if good.size and np.median(good) < 5e8:                    # before 1985: not Unix seconds
+        raise ValueError(f"unknown time format ({kind}), first values {good[:3]}")
+    return pd.DatetimeIndex(pd.to_datetime(sec, unit="s")).as_unit("ns")
+
+
 def read_file(spec: PadSpec, file: str) -> dict:
     """One CDF -> dict(time, flux[T, pa, E], energy[T, E], pitch_angle[T, pa], vars, units). Raises on bad files."""
     import cdflib
@@ -399,7 +426,7 @@ def read_file(spec: PadSpec, file: str) -> dict:
         raise KeyError(f"cannot identify {missing} among variables {names}")
 
     kind = str(cdf.varinq(tvar).Data_Type_Description)
-    t = cu.to_datetime_index(cdf.varget(tvar), _TIME_TYPES.get(kind, "cdf_tt2000"))
+    t = _to_times(cdf.varget(tvar), kind)
     flux = np.asarray(cdf.varget(fvar), dtype=float)
     if flux.ndim != 3 or flux.shape[0] != len(t):
         raise ValueError(f"{fvar}: expected (time, a, b) with {len(t)} samples, got {flux.shape}")

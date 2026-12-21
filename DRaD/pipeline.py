@@ -36,15 +36,17 @@ def _log_failure(sc, month, exc) -> None:
 
 
 def plot_timeseries_pad(df, pad=None):
-    """Static version of Spacecraft.visualize: V, N, T, |B| by polarity, B_RTN, S_p and (optional) electron PAD.
+    """Static version of Spacecraft.visualize: V, N, T, |B| by polarity, B_RTN, S_p (with O7/O6 if available),
+    (optional) electron PAD and spacecraft position R / LAT (if available).
 
-    df  : legacy-aliased product (needs V N T B POL B_R B_T B_N S_P)
+    df  : legacy-aliased product (needs V N T B POL B_R B_T B_N S_P; uses O7_O6_RATIO, R, LAT if present)
     pad : (times, pitch_angle, flux[T, n_pa]) from pad.summary(), or None -> no PAD panel
     """
     import matplotlib.pyplot as plt
     import numpy as np
 
-    n = 7 if pad is not None else 6
+    pos_cols = [c for c in ('R', 'LAT') if c in df.columns]
+    n = 6 + (pad is not None) + bool(pos_cols)
     fig, ax = plt.subplots(n, 1, sharex=True, figsize=(12, 1.9 * n), gridspec_kw=dict(hspace=0.06))
     x = df.index
     for a, (col, ylabel) in zip(ax, [('V', 'V [km/s]'), ('N', 'N [cm⁻³]'), ('T', 'T [K]')]):
@@ -62,10 +64,17 @@ def plot_timeseries_pad(df, pad=None):
     ax[4].set_ylabel('B [nT]')
     ax[4].legend(loc='upper right', ncol=3, framealpha=0.75)
 
+    # S_p (left axis), O7/O6 (right axis)
     ax[5].plot(x, df['S_P'], color='black', lw=1, rasterized=True)
     ax[5].axhspan(2.69, 4, color='grey', alpha=0.5, lw=0)
     ax[5].set_ylabel('S_p [eV cm²]')
     ax[5].set_yscale('log')
+    if 'O7_O6_RATIO' in df.columns:
+        twin = ax[5].twinx()
+        twin.plot(x, df['O7_O6_RATIO'], color='darkorange', lw=1, rasterized=True)
+        twin.set_yscale('log')
+        twin.set_ylabel('O7/O6', color='darkorange')
+        twin.tick_params(axis='y', which='both', colors='darkorange')
 
     if pad is not None:
         pt, pa, z = pad
@@ -76,6 +85,17 @@ def plot_timeseries_pad(df, pad=None):
         ax[6].set_ylabel('PA [deg]')
         cax = ax[6].inset_axes([1.01, 0, 0.012, 1])          # inset keeps the time axes aligned
         fig.colorbar(mesh, cax=cax, label='log10 flux')
+
+    # spacecraft position at the bottom: R (left axis), LAT (right axis)
+    if pos_cols:
+        styles = {'R': ('R [au]', 'black'), 'LAT': ('LAT [deg]', 'purple')}
+        axes = [ax[-1]] + ([ax[-1].twinx()] if len(pos_cols) == 2 else [])
+        for a, col in zip(axes, pos_cols):
+            label, color = styles[col]
+            a.plot(x, df[col], color=color, lw=1, rasterized=True)
+            a.set_ylabel(label, color=color)
+            a.tick_params(axis='y', colors=color)
+
     ax[0].set_xlim(x[0], x[-1])
     fig.subplots_adjust(left=0.07, right=0.92, top=0.98, bottom=0.05)
     return fig

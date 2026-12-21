@@ -256,7 +256,8 @@ class Spacecraft:
         return t[order], pa, z[order]
 
     def visualize(self, months="all", cadence=None, sw_filter: bool = False, plot_pad=True, legacy: bool | None = None):
-        """Interactive plotly figure: V, N, T, |B| by polarity, B_RTN, S_p and (if available) the electron PAD.
+        """Interactive plotly figure: V, N, T, |B| by polarity, B_RTN, S_p (with O7/O6 if available),
+        the electron PAD (if available) and spacecraft position R / LAT (if available).
 
         The PAD panel shows flux averaged over energy vs pitch angle (log colour scale); it is skipped for
         spacecraft without PAD data. Nothing is thinned, so long ranges at native cadence are heavy.
@@ -272,9 +273,29 @@ class Spacecraft:
             pad = self._pad_for_plot(months, cadence)
         else:
             pad = None
-        n_panels = 7 if pad is not None else 6
 
-        fig = make_subplots(rows=n_panels, cols=1, shared_xaxes=True, vertical_spacing=0.015)
+        has_o76 = 'O7_O6_RATIO' in df.columns
+        pos_cols = [c for c in ('R', 'LAT') if c in df.columns]
+
+        # panel layout: 6 fixed panels, then PAD, then position at the very bottom
+        sp_row = 6
+        n_panels = sp_row
+        pad_row = pos_row = None
+        if pad is not None:
+            n_panels += 1
+            pad_row = n_panels
+        if pos_cols:
+            n_panels += 1
+            pos_row = n_panels
+
+        twin_rows = set()
+        if has_o76:
+            twin_rows.add(sp_row)
+        if len(pos_cols) == 2:
+            twin_rows.add(pos_row)
+        specs = [[{'secondary_y': row in twin_rows}] for row in range(1, n_panels + 1)]
+
+        fig = make_subplots(rows=n_panels, cols=1, shared_xaxes=True, vertical_spacing=0.015, specs=specs)
         x = df.index
         line = lambda c: dict(color=c, width=1)
 
@@ -298,11 +319,18 @@ class Spacecraft:
                                        name=col, legend='legend3'), row=5, col=1)
         fig.update_yaxes(title_text='B [nT]', row=5, col=1)
 
-        # Plasma-beta-like S_p with the shaded 2.69–4 band
+        # Plasma-beta-like S_p with the shaded 2.69–4 band (left axis), O7/O6 (right axis)
         fig.add_trace(go.Scattergl(x=x, y=df['S_P'], mode='lines', line=line('black'),
-                                   name='S_p', showlegend=False), row=6, col=1)
-        fig.add_hrect(y0=2.69, y1=4, fillcolor='grey', opacity=0.5, line_width=0, row=6, col=1)
-        fig.update_yaxes(type='log', title_text='S_p [eV cm²]', row=6, col=1)
+                                   name='S_p', showlegend=False), row=sp_row, col=1)
+        fig.add_hrect(y0=2.69, y1=4, fillcolor='grey', opacity=0.5, line_width=0, row=sp_row, col=1)
+        # secondary_y=False, otherwise the update also hits the right axis
+        fig.update_yaxes(type='log', title_text='S_p [eV cm²]', row=sp_row, col=1, secondary_y=False)
+        if has_o76:
+            fig.add_trace(go.Scattergl(x=x, y=df['O7_O6_RATIO'], mode='lines', line=line('darkorange'),
+                                       name='O7/O6', showlegend=False),
+                          row=sp_row, col=1, secondary_y=True)
+            fig.update_yaxes(type='log', title_text='O7/O6', color='darkorange', showgrid=False,
+                             row=sp_row, col=1, secondary_y=True)
 
         # electron PAD: pitch angle vs time, flux averaged over energy
         if pad is not None:
@@ -311,18 +339,33 @@ class Spacecraft:
                 logz = np.where(z > 0, np.log10(z), np.nan)
             fig.add_trace(go.Heatmap(x=pt, y=pa, z=logz.T, colorscale='Viridis', name='PAD',
                                      showscale=True, hovertemplate='%{x}<br>PA %{y:.0f}°<br>log10 flux %{z:.2f}<extra></extra>'),
-                          row=7, col=1)
-            fig.update_yaxes(title_text='PA [deg]', range=[0, 180], row=7, col=1)
-            dom = fig.get_subplot(7, 1).yaxis.domain
+                          row=pad_row, col=1)
+            fig.update_yaxes(title_text='PA [deg]', range=[0, 180], row=pad_row, col=1)
+            sub = fig.get_subplot(pad_row, 1)
+            dom = sub.yaxis.domain
             fig.update_traces(colorbar=dict(title='log10 flux', len=dom[1] - dom[0], y=(dom[0] + dom[1]) / 2,
-                                            yanchor='middle', thickness=10),
+                                            yanchor='middle', thickness=10,
+                                            x=sub.xaxis.domain[1] + 0.01, xanchor='left'),
                               selector=dict(type='heatmap'))
 
-        fig.update_layout(height=900 if n_panels == 6 else 1050, margin=dict(l=70, r=20, t=60, b=40),
+        # spacecraft position: R (left axis), LAT (right axis)
+        if pos_cols:
+            styles = {'R': ('R [au]', 'black'), 'LAT': ('LAT [deg]', 'purple')}
+            for i, col in enumerate(pos_cols):
+                label, color = styles[col]
+                sec = {'secondary_y': i == 1} if pos_row in twin_rows else {}
+                fig.add_trace(go.Scattergl(x=x, y=df[col], mode='lines', line=line(color),
+                                           name=col, showlegend=False), row=pos_row, col=1, **sec)
+                fig.update_yaxes(title_text=label, color=color, row=pos_row, col=1, **sec)
+                if i == 1:
+                    fig.update_yaxes(showgrid=False, row=pos_row, col=1, **sec)
+
+        fig.update_layout(height=150 * n_panels, margin=dict(l=70, r=70, t=60, b=40),
                           template='simple_white')
         for lg, row in (('legend2', 4), ('legend3', 5)):    # the legends of the two B panels sit inside those panels
-            top = fig.get_subplot(row, 1).yaxis.domain[1]
-            fig.update_layout(**{lg: dict(x=0.995, y=top, xanchor='right', yanchor='top',
+            sub = fig.get_subplot(row, 1)
+            fig.update_layout(**{lg: dict(x=sub.xaxis.domain[1] - 0.005, y=sub.yaxis.domain[1],
+                                          xanchor='right', yanchor='top',
                                           orientation='h', itemsizing='constant',
                                           bgcolor='rgba(255,255,255,0.75)')})
         fig.update_xaxes(type='date', range=[str(df.index[0]), str(df.index[-1])])
