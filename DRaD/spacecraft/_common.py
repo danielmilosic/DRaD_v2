@@ -22,8 +22,10 @@ def download_spdf(path: str, out_dir, start: pd.Timestamp, end: pd.Timestamp) ->
     from bs4 import BeautifulSoup
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    todo = []
     for year in range(start.year, (end - pd.Timedelta(nanoseconds=1)).year + 1):
         url = f"{SPDF}{path}/{year}/"
+        log.info("%s: looking for files of %d", path, year)
         resp = requests.get(url, timeout=60)
         if resp.status_code != 200:
             log.warning("SPDF listing failed (%s): %s", resp.status_code, url)
@@ -34,18 +36,10 @@ def download_spdf(path: str, out_dir, start: pd.Timestamp, end: pd.Timestamp) ->
             m = re.search(r"_(\d{8})_v\d+\.cdf$", href, re.I)
             if m:
                 latest[m.group(1)] = max(href, latest.get(m.group(1), ""))
-        for day, href in sorted(latest.items()):
-            if not start.normalize() <= pd.to_datetime(day, format="%Y%m%d") < end:
-                continue
-            dest = out_dir / href
-            if dest.exists() and dest.stat().st_size > 0:
-                continue
-            log.info("downloading %s", href)
-            r = requests.get(urljoin(url, href), timeout=300)
-            r.raise_for_status()
-            part = dest.with_name(dest.name + ".part")     # no truncated CDF after an interruption
-            part.write_bytes(r.content)
-            part.replace(dest)
+        todo += [(urljoin(url, href), out_dir / href) for day, href in sorted(latest.items())
+                 if start.normalize() <= pd.to_datetime(day, format="%Y%m%d") < end]
+    fetch(todo, path)
+
 
 def fetch(todo: list, label: str) -> None:
     """Download [(url, destination), ...], skipping files already on disk and reporting progress."""
@@ -70,15 +64,28 @@ def fetch(todo: list, label: str) -> None:
     if new:
         log.info("%s: finished, %.1f MB in %.0f s", label, total, time.monotonic() - t0)
 
+
+def to_times(values, kind: str) -> pd.DatetimeIndex:
+    """CDF_EPOCH / TT2000 variables, or plain numbers holding Unix seconds (Wind 3DP)."""
+    if kind in ("CDF_EPOCH", "CDF_TIME_TT2000"):
+        return cu.to_datetime_index(values, "cdf_tt2000" if "TT2000" in kind else "cdf_epoch")
+    sec = np.array(values, dtype=float).ravel()
+    sec[~((sec > 0) & (sec < 1e10))] = np.nan                  # fill values -> NaT
+    good = sec[np.isfinite(sec)]
+    if good.size and np.median(good) < 5e8:                    # before 1985: not Unix seconds
+        raise ValueError(f"unknown time format ({kind}), first values {good[:3]}")
+    return pd.DatetimeIndex(pd.to_datetime(sec, unit="s")).as_unit("ns")
+
+
 def read_vars(files: list[str], names: list[str]):
     """-> (times, DataFrame). The time variable and its CDF type are taken from the first variable's DEPEND_0."""
     import cdflib
 
     cdf = cdflib.CDF(files[0])
     tvar = cdf.varattsget(names[0]).get("DEPEND_0", "Epoch")
-    kind = "cdf_tt2000" if "TT2000" in str(cdf.varinq(tvar).Data_Type_Description) else "cdf_epoch"
+    kind = str(cdf.varinq(tvar).Data_Type_Description)
     df = cu.read_cdf(files, [tvar, *names])
-    return cu.to_datetime_index(df[tvar], kind), df
+    return to_times(df[tvar], kind), df
 
 
 def clean(a) -> np.ndarray:

@@ -44,6 +44,7 @@ import pandas as pd
 
 from . import cdfutil as cu
 from . import config, pipeline, storage
+from .spacecraft._common import to_times
 from .resample import parse_cadence, regular_grid
 from .spacecraft.base import fmt, parse_timeframe
 
@@ -395,18 +396,6 @@ def _read_solo_l1_pad(cdf, names):
     )
 
 
-def _to_times(values, kind: str) -> pd.DatetimeIndex:
-    """CDF_EPOCH / TT2000 variables, or plain numbers holding Unix seconds (Wind 3DP elpd)."""
-    if kind in _TIME_TYPES:
-        return cu.to_datetime_index(values, _TIME_TYPES[kind])
-    sec = np.array(values, dtype=float).ravel()
-    sec[~((sec > 0) & (sec < 1e10))] = np.nan                  # fill values -> NaT
-    good = sec[np.isfinite(sec)]
-    if good.size and np.median(good) < 5e8:                    # before 1985: not Unix seconds
-        raise ValueError(f"unknown time format ({kind}), first values {good[:3]}")
-    return pd.DatetimeIndex(pd.to_datetime(sec, unit="s")).as_unit("ns")
-
-
 def read_file(spec: PadSpec, file: str) -> dict:
     """One CDF -> dict(time, flux[T, pa, E], energy[T, E], pitch_angle[T, pa], vars, units). Raises on bad files."""
     import cdflib
@@ -426,7 +415,7 @@ def read_file(spec: PadSpec, file: str) -> dict:
         raise KeyError(f"cannot identify {missing} among variables {names}")
 
     kind = str(cdf.varinq(tvar).Data_Type_Description)
-    t = _to_times(cdf.varget(tvar), kind)
+    t = to_times(cdf.varget(tvar), kind)
     flux = np.asarray(cdf.varget(fvar), dtype=float)
     if flux.ndim != 3 or flux.shape[0] != len(t):
         raise ValueError(f"{fvar}: expected (time, a, b) with {len(t)} samples, got {flux.shape}")
