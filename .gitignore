@@ -1,6 +1,7 @@
 /examples (1).ipynb
 /logs
-/loop.py
+loop.py
+update_all_spacecraft.py
 /maven_data
 /psp_data
 /solar_orbiter_data

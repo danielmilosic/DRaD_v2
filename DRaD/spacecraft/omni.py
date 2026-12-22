@@ -45,6 +45,7 @@ class OMNI(Spacecraft):
         v = np.where(v > 0, v, np.nan)
         n = np.where(n > 0, n, np.nan)
         T = np.where(T > 0, T, np.nan)
+        T = np.where(T < 9000000, T, np.nan)
         # GSE -> RTN (up to the few-degree ecliptic/solar-equator tilt): R = -X, T = -Y, N = +Z.
         # The old code stored BX/BY/BZ_GSE as B_R/B_T/B_N, which flips the sign of B_R and B_T and
         # therefore the polarity. V_T = -Vy is still the Earth-frame value (no +29.8 km/s correction).

@@ -15,7 +15,7 @@ Use load()/unpack() to get arrays shaped (time, pitch_angle, energy).
 
 Instruments (electron PAD products):
     psp       SWEAP/SPAN-E   L3 spe_sf0_pad
-    solo      SWA/EAS        eas-padc (L2, falls back to L1)
+    solo      SWA/EAS        computed from L2 eas1/eas2-nm3d-def (normal-mode 3D) + MAG rtn-normal (shared with solo.py) (not great)
     stereo_a  IMPACT/SWEA    pad (L1)
     maven     SWEA           L2 svypad
     stereo_b  IMPACT/SWEA    pad (L2), data end 2014-09
@@ -74,10 +74,8 @@ SPECS = {
     "psp": PadSpec("psp", "SWEAP/SPAN-E", "2018-10", "sweap/spe/l3/spe_sf0_pad",
                    flux_vars=("EFLUX_VS_PA_E",), energy_vars=("ENERGY_VALS",), pa_vars=("PITCHANGLE",),
                    notes="L3 survey PAD, energy flux"),
-    "solo": PadSpec("solo", "SWA/EAS", "2020-02", "pad",
-                    flux_vars=("SWA_EAS_PAD_Data", "SWA_EAS_BM_Data"),
-                    energy_vars=("SWA_EAS_ENERGY", "Energy"), pa_vars=("SWA_EAS_PAD_PA", "PitchAngle"),
-                    notes="eas-padc; files moved to <raw_root>/pad so the plasma finder never sees them"),
+    "solo": PadSpec("solo", "SWA/EAS", "2020-02", "nm3d",
+                    notes="PAD from normal-mode 3D (EAS1 + EAS2), differential energy flux, MAG rtn-normal"),
     "stereo_a": PadSpec("stereo_a", "IMPACT/SWEA", "2007-01", "ahead/l1/impact/swea_pad",
                         flux_vars=("PAD_Data", "PAD"), energy_vars=("Energy", "ENERGY"),
                         pa_vars=("PitchAngle", "PITCH_ANGLE", "PA"), notes="L1 PAD"),
@@ -200,6 +198,32 @@ def _download_stereo(sc, spec: PadSpec, start, end, probe="ahead") -> None:
     fetch(todo, f"{sc.name} PAD")
 
 
+def _download_solo(sc, spec: PadSpec, tr) -> None:
+    """Normal-mode 3D of both EAS heads (moved away from the PAS folder) plus the MAG files solo.py uses.
+
+    MAG stays in <root>/mag, so files that are already there are not downloaded again. Those are
+    remembered, so that the PAD clean-up only deletes MAG files that it downloaded itself.
+    """
+    import pyspedas
+
+    sc._pad_keep = set(_solo_mag_files(sc, *tr))
+    for head in _SOLO_HEADS:
+        files = pyspedas.projects.solo.swa(trange=tr, level="l2", datatype=f"eas{head}-nm3d-def",
+                                           get_support_data=True, downloadonly=True)
+        if not files:
+            log.warning("solo: no L2 eas%d-nm3d-def files for %s", head, tr)
+        _relocate(files, sc.root / spec.raw_dir / f"eas{head}")
+    pyspedas.projects.solo.mag(trange=tr, level="l2", datatype="rtn-normal", downloadonly=True)
+    if not _solo_mag_files(sc, *tr):
+        log.warning("solo: no L2 MAG rtn-normal files for %s", tr)
+
+
+def _solo_mag_files(sc, t0, t1) -> list[str]:
+    """MAG L2 rtn-normal files (not the 1-minute or burst ones) in the folder solo.py downloads to."""
+    return [f for f in sc._ff(sc.root / "mag", t0, t1)
+            if re.search(r"mag-rtn-normal_\d{8}.*\.cdf$", os.path.basename(f), re.I)]
+
+
 def download(sc, month) -> None:
     import pyspedas
 
@@ -211,14 +235,7 @@ def download(sc, month) -> None:
         pyspedas.projects.psp.spe(trange=tr, datatype="spe_sf0_pad", level="l3", get_support_data=True,
                                   downloadonly=True)
     elif sc.name == "solo":
-        files = pyspedas.projects.solo.swa(trange=tr, level="l2", datatype="eas-padc",
-                                           get_support_data=True, downloadonly=True)
-        if not files:
-            log.info("solo: no L2 eas-padc files, trying L1")
-            files = pyspedas.projects.solo.swa(trange=tr, level="l1", datatype="eas-padc",
-                                               get_support_data=True, downloadonly=True)
-        # L2 files land inside swa/science/l2, which the plasma finder walks recursively -> move them.
-        _relocate(files, sc.root / spec.raw_dir)
+        _download_solo(sc, spec, tr)
     elif sc.name == "stereo_a":
         _download_stereo(sc, spec, start, end)
     elif sc.name == "stereo_b":
@@ -235,7 +252,12 @@ def download(sc, month) -> None:
 def find_raw(sc, month) -> list[str]:
     spec = SPECS[sc.name]
     start, end = parse_timeframe(month)
-    files = sc._ff(sc.root / spec.raw_dir, fmt(start), fmt(end))
+    dirs = [sc.root / spec.raw_dir]
+    if sc.name == "solo":      # one search per product, so that files of the same day do not collide
+        dirs = [sc.root / spec.raw_dir / f"eas{h}" for h in _SOLO_HEADS]
+    files = [f for d in dirs for f in sc._ff(d, fmt(start), fmt(end))]
+    if sc.name == "solo":
+        files += _solo_mag_files(sc, fmt(start), fmt(end))
     if spec.file_filter:
         files = [f for f in files if re.search(spec.file_filter, os.path.basename(f))]
     return sorted(f for f in files if f.endswith(".cdf"))
@@ -273,127 +295,194 @@ def _per_time(arr, n_time, n_bins, what):
     return a[tuple(idx)]
 
 
-def _read_solo_l1_pad(cdf, names):
-    """Read SOLO EAS L1 burst-mode data and calculate pitch angles."""
+# ---------------------------------------------------------------------------- solo (normal-mode 3D)
+_SOLO_HEADS = (1, 2)
+# fixed pitch-angle grid for SolO; 11.25 deg = azimuth bin width of EAS
+_SOLO_PA_EDGES = np.linspace(0.0, 180.0, 17)
+_SOLO_ACQ_NS = 1_000_000_000      # one 3D distribution takes 1 s, EPOCH is at its centre
+_SOLO_CHUNK = 64                  # records read at once (one record is 16 x 64 x 32 doubles)
 
-    required = [
-        "EPOCH",
-        "SWA_EAS_BM_Data",
-        "SWA_EAS_ENERGY",
-        "SWA_EAS_ELEVATION",
-        "SWA_EAS_AZIMUTH",
-        "SWA_EAS_MagDataUsed",
-        "EAS_TO_MAG",
-    ]
+
+def _cdf_names(cdf):
+    info = cdf.cdf_info()
+    return list(getattr(info, "zVariables", None) or info["zVariables"])
+
+
+def _read_solo_mag(file: str):
+    """MAG L2 rtn-normal -> (time in ns, B_RTN[T, 3]), finite samples only."""
+    import cdflib
+
+    cdf = cdflib.CDF(file)
+    epoch = np.atleast_1d(cdf.varget("EPOCH"))
+    b = np.asarray(cdf.varget("B_RTN"), dtype=float).reshape(len(epoch), 3)
+    good = (epoch > 0) & np.all(np.isfinite(b) & (np.abs(b) < 1e30), axis=1)
+    return _ns(cu.to_datetime_index(epoch[good], "cdf_tt2000")), b[good]
+
+
+def _mean_b(t_ns, mag_t, mag_b):
+    """Unit vector of B averaged over each EAS acquisition; NaN where MAG has no sample."""
+    order = np.argsort(mag_t)
+    mag_t, mag_b = mag_t[order], mag_b[order]
+    total = np.vstack([np.zeros(3), np.cumsum(mag_b, axis=0)])
+    a = np.searchsorted(mag_t, t_ns - _SOLO_ACQ_NS // 2, side="left")
+    z = np.searchsorted(mag_t, t_ns + _SOLO_ACQ_NS // 2, side="right")
+    b = np.full((len(t_ns), 3), np.nan)
+    np.divide(total[z] - total[a], (z - a)[:, None], out=b, where=(z > a)[:, None])
+    norm = np.linalg.norm(b, axis=1, keepdims=True)
+    return np.divide(b, norm, out=np.full_like(b, np.nan), where=norm > 0)
+
+
+def _read_solo_head(file: str, head: int, mag_t, mag_b) -> dict:
+    """One NM3D file of one head -> per-bin SUM and COUNT of pixels, so the two heads can be combined.
+
+    Data are (time, elevation, energy, azimuth). AZIMUTH is an electron flow direction, ELEVATION a look
+    direction (hence the minus sign on z). Both are in the sensor frame, and EAS<head>_TO_RTN (one matrix
+    per record) takes them to RTN, the frame of B.
+    """
+    import cdflib
+
+    cdf = cdflib.CDF(file)
+    names = _cdf_names(cdf)
+    data_var = f"SWA_EAS{head}_NM3D_DEF_Data"
+    energy_var = f"SWA_EAS{head}_ENERGY"
+    required = ["EPOCH", data_var, energy_var, "SWA_EAS_ELEVATION", "SWA_EAS_AZIMUTH", f"EAS{head}_TO_RTN"]
     missing = [v for v in required if v not in names]
     if missing:
-        raise KeyError(f"SOLO L1 PAD missing variables: {missing}")
+        raise KeyError(f"missing variables: {missing}")
 
-    t = cu.to_datetime_index(
-        cdf.varget("EPOCH"), "cdf_tt2000"
-    )
+    def static(name):
+        return np.squeeze(np.asarray(cdf.varget(name), dtype=float))
 
-    raw = np.asarray(cdf.varget("SWA_EAS_BM_Data"), dtype=float)
-    energy = np.asarray(cdf.varget("SWA_EAS_ENERGY"), dtype=float)
-    elevation = np.asarray(cdf.varget("SWA_EAS_ELEVATION"), dtype=float)
-    azimuth = np.asarray(cdf.varget("SWA_EAS_AZIMUTH"), dtype=float)
-    b_mag = np.asarray(cdf.varget("SWA_EAS_MagDataUsed"), dtype=float)
-    rotation = np.asarray(cdf.varget("EAS_TO_MAG"), dtype=float)
+    energy, elevation = static(energy_var), static("SWA_EAS_ELEVATION")
+    azimuth = static("SWA_EAS_AZIMUTH")
 
-    nt, n_elev, n_energy, n_az = raw.shape
+    el = np.deg2rad(elevation)[:, None]
+    az = np.deg2rad(azimuth)[None, :]
+    v = np.stack(np.broadcast_arrays(np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), -np.sin(el)),
+                 axis=-1).reshape(-1, 3)                                  # (pixel, 3), sensor frame
 
-    if len(t) != nt:
-        raise ValueError("EAS data and EPOCH lengths differ")
+    epoch = np.atleast_1d(cdf.varget("EPOCH"))
+    good = epoch > 0
+    if not good.any():
+        raise ValueError("no record with a valid EPOCH")
+    times = cu.to_datetime_index(epoch[good], "cdf_tt2000")
+    b = _mean_b(_ns(times), mag_t, mag_b)
+    records = np.flatnonzero(good)
 
-    if energy.shape != (nt, n_energy):
-        raise ValueError(f"Unexpected energy shape: {energy.shape}")
+    n_pa, n_e, n_pix = len(_SOLO_PA_EDGES) - 1, energy.size, len(v)
+    total = np.zeros((len(times), n_pa, n_e), np.float64)
+    count = np.zeros((len(times), n_pa, n_e), np.int32)
+    for i in range(0, len(records), _SOLO_CHUNK):
+        rec = records[i:i + _SOLO_CHUNK]
+        raw = np.asarray(cdf.varget(data_var, startrec=int(rec[0]), endrec=int(rec[-1])), dtype=float)
+        raw = raw.reshape(-1, elevation.size, n_e, azimuth.size)[rec - rec[0]]
+        pixels = raw.transpose(0, 1, 3, 2).reshape(len(rec), n_pix, n_e)
+        finite = np.isfinite(pixels) & (pixels >= 0)                     # drops the -1e31 fill
+        pixels = np.where(finite, pixels, 0.0)
 
-    if elevation.shape != (nt, n_elev):
-        raise ValueError(f"Unexpected elevation shape: {elevation.shape}")
+        rotation = np.asarray(cdf.varget(f"EAS{head}_TO_RTN", startrec=int(rec[0]), endrec=int(rec[-1])),
+                              dtype=float).reshape(-1, 3, 3)[rec - rec[0]]
+        rotation[np.abs(rotation) > 1e30] = np.nan
+        b_sensor = np.einsum("ti,tij->tj", b[i:i + len(rec)], rotation)   # B in the sensor frame
+        cos_pa = b_sensor @ v.T                                          # (time, pixel)
+        pa = np.rad2deg(np.arccos(np.clip(cos_pa, -1.0, 1.0)))
+        which = np.clip(np.searchsorted(_SOLO_PA_EDGES, pa, side="right") - 1, 0, n_pa - 1)
+        which[~np.isfinite(pa)] = -1                                     # no B: in no bin
+        member = (which[:, None, :] == np.arange(n_pa)[None, :, None]).astype(float)   # (time, pa, pixel)
+        total[i:i + len(rec)] = member @ pixels
+        count[i:i + len(rec)] = np.rint(member @ finite.astype(float))
 
-    if azimuth.shape != (n_az,):
-        raise ValueError(f"Unexpected azimuth shape: {azimuth.shape}")
+    units = str(cdf.varattsget(data_var).get("UNITS", ""))
+    e_units = str(cdf.varattsget(energy_var).get("UNITS", ""))
+    return dict(time=times, total=total, count=count, energy=energy, units=units, energy_units=e_units)
 
-    # Mask CDF fill values.
-    fill = cdf.varattsget("SWA_EAS_BM_Data").get("FILLVAL")
-    if fill is not None:
-        raw[raw == fill] = np.nan
 
-    raw[raw < 0] = np.nan
+def _merge_heads(parts: list[dict]):
+    """Combine the heads of one day. Samples seen by only one head are kept."""
+    base = parts[0]
+    t, total, count = base["time"], base["total"], base["count"]
+    keep = ~t.duplicated()
+    t, total, count = t[keep], total[keep], count[keep]
+    for other in parts[1:]:
+        if not np.allclose(base["energy"], other["energy"], rtol=0.05):
+            raise ValueError("EAS1 and EAS2 energy tables differ by more than 5%")
+        keep = ~other["time"].duplicated()
+        ot, os_, oc = other["time"][keep], other["total"][keep], other["count"][keep]
+        order = np.argsort(_ns(t))
+        t, total, count = t[order], total[order], count[order]
+        match = t.get_indexer(ot, method="nearest", tolerance=pd.Timedelta("1s"))
+        hit = match >= 0
+        np.add.at(total, match[hit], os_[hit])
+        np.add.at(count, match[hit], oc[hit])
+        t = t.append(ot[~hit])
+        total = np.concatenate([total, os_[~hit]])
+        count = np.concatenate([count, oc[~hit]])
+    flux = np.full(total.shape, np.nan, np.float32)
+    np.divide(total, count, out=flux, where=count > 0, casting="unsafe")
+    energy = np.mean([p["energy"] for p in parts], axis=0)
+    return t, flux, energy
 
-    for a in (energy, elevation, azimuth, b_mag, rotation):
-        a[a <= -1e30] = np.nan
 
-    # Instrument look directions.
-    # Assumes spherical coordinates:
-    # x = cos(elevation)*cos(azimuth)
-    # y = cos(elevation)*sin(azimuth)
-    # z = sin(elevation)
+def _read_month_solo(files: list[str]):
+    """All NM3D + MAG files of a month -> (DataFrame, meta), processed day by day."""
+    latest = {}                                            # (product folder, day) -> newest version
+    for f in sorted(files, key=os.path.basename):
+        m = re.search(r"_(\d{8})", os.path.basename(f))
+        if m:
+            product = "mag" if "mag-rtn" in os.path.basename(f).lower() else Path(f).parent.name
+            latest[(product, m.group(1))] = f
+    days = sorted({day for product, day in latest if product != "mag"})
 
-    el = np.deg2rad(elevation[:, :, None])
-    az = np.deg2rad(azimuth[None, None, :])
-
-    ce = np.cos(el)
-
-    look_eas = np.stack(
-        np.broadcast_arrays(
-            ce * np.cos(az),
-            ce * np.sin(az),
-            np.sin(el) * np.ones_like(az)
-        ),
-        axis=-1
-    )
-
-    # Transform EAS look directions into MAG coordinates.
-    look_mag = np.einsum(
-        "tij,tpaj->tpai",
-        rotation,
-        look_eas
-    )
-
-    # Normalize magnetic field and calculate pitch angle.
-    b_norm = np.linalg.norm(b_mag, axis=1)
-
-    b_unit = np.full_like(b_mag, np.nan)
-    valid_b = np.isfinite(b_norm) & (b_norm > 0)
-
-    b_unit[valid_b] = (
-        b_mag[valid_b] / b_norm[valid_b, None]
-    )
-
-    dot = np.einsum("tpai,ti->tpa", look_mag, b_unit)
-    pa = np.rad2deg(np.arccos(np.clip(dot, -1.0, 1.0)))
-
-    # Reorder flux:
-    # (time, elevation, energy, azimuth)
-    # -> (time, elevation, azimuth, energy)
-    # -> (time, pitch_angle_bin, energy)
-
-    flux = raw.transpose(0, 1, 3, 2).reshape(
-        nt, n_elev * n_az, n_energy
-    )
-
-    pa = pa.reshape(nt, n_elev * n_az)
-
-    units = {
-        "flux": str(cdf.varattsget("SWA_EAS_BM_Data").get("UNITS", "")),
-        "energy": str(cdf.varattsget("SWA_EAS_ENERGY").get("UNITS", "")),
-        "pitch_angle": "degree",
-    }
-
-    return dict(
-        time=t,
-        flux=flux.astype(np.float32),
-        energy=energy,
-        pitch_angle=pa,
-        vars=dict(
-            time="EPOCH",
-            flux="SWA_EAS_BM_Data",
-            energy="SWA_EAS_ENERGY",
-            pitch_angle="calculated_from_EAS_TO_MAG",
-        ),
-        units=units,
-    )
+    chunks, skipped, units = [], [], {}
+    n_pa = len(_SOLO_PA_EDGES) - 1
+    centres = (0.5 * (_SOLO_PA_EDGES[:-1] + _SOLO_PA_EDGES[1:])).astype(np.float32)
+    n_e = None
+    for day in days:
+        eas = [(h, latest[(f"eas{h}", day)]) for h in _SOLO_HEADS if (f"eas{h}", day) in latest]
+        try:
+            if ("mag", day) not in latest:
+                raise FileNotFoundError("no MAG file for this day")
+            mag_t, mag_b = _read_solo_mag(latest[("mag", day)])
+        except Exception as exc:
+            log.warning("SKIPPING solo PAD day %s: %s", day, exc)
+            skipped += [f for _, f in eas]
+            continue
+        parts = []
+        for head, f in eas:
+            try:
+                parts.append(_read_solo_head(f, head, mag_t, mag_b))
+            except Exception as exc:
+                log.warning("SKIPPING solo PAD file %s: %s", f, exc)
+                skipped.append(f)
+        if not parts:
+            continue
+        try:
+            t, flux, energy = _merge_heads(parts)
+            if n_e not in (None, energy.size):
+                raise ValueError(f"{energy.size} energies, expected {n_e}")
+        except Exception as exc:
+            log.warning("SKIPPING solo PAD day %s: %s", day, exc)
+            skipped += [f for _, f in eas]
+            continue
+        n_e, n = energy.size, len(t)
+        valid = np.isfinite(flux).any(axis=(1, 2))          # drop samples without B or data
+        if not valid.all():
+            log.info("solo %s: %d of %d samples have no MAG or no data", day, n - valid.sum(), n)
+        units = {"flux": parts[0]["units"], "energy": parts[0]["energy_units"], "pitch_angle": "degree"}
+        chunks.append(pd.DataFrame({
+            "flux": list(flux[valid].reshape(valid.sum(), -1)),
+            "energy": list(np.tile(energy.astype(np.float32), (valid.sum(), 1))),
+            "pitch_angle": list(np.tile(centres, (valid.sum(), 1))),
+        }, index=t[valid]))
+    chunks = [c for c in chunks if len(c)]
+    if not chunks:
+        return pd.DataFrame(), {"skipped_files": skipped}
+    df = pd.concat(chunks).sort_index()
+    df = df[~df.index.duplicated(keep="first") & df.index.notna()]
+    meta = {"n_pa": n_pa, "n_energy": n_e, "units": units, "skipped_files": skipped,
+            "source_variables": {"flux": "SWA_EAS{1,2}_NM3D_DEF_Data", "energy": "SWA_EAS{1,2}_ENERGY",
+                                 "pitch_angle": "calculated from B_RTN and EAS{1,2}_TO_RTN"}}
+    return df, meta
 
 
 def read_file(spec: PadSpec, file: str) -> dict:
@@ -401,10 +490,7 @@ def read_file(spec: PadSpec, file: str) -> dict:
     import cdflib
 
     cdf = cdflib.CDF(file)
-    info = cdf.cdf_info()
-    names = list(getattr(info, "zVariables", None) or info["zVariables"])
-    if spec.spacecraft == "solo":
-        return _read_solo_l1_pad(cdf, names)
+    names = _cdf_names(cdf)
 
     tvar = _lookup(names, spec.time_vars, (r"epoch", r"^time"))
     fvar = _lookup(names, spec.flux_vars, (r"pad", r"eflux", r"flux", r"_data$"))
@@ -453,6 +539,8 @@ def read_file(spec: PadSpec, file: str) -> dict:
 
 def read_month(sc, spec: PadSpec, files: list[str]):
     """All files of a month -> (DataFrame, meta). Unreadable or shape-inconsistent files are skipped and logged."""
+    if spec.spacecraft == "solo":          # two sensor heads plus MAG, so not one file at a time
+        return _read_month_solo(files)
     chunks, skipped, shape, used, units = [], [], None, None, {}
     for f in files:
         try:
@@ -603,6 +691,8 @@ def process_month(sc, month: str, cadences=(), overwrite=False, keep_raw=False, 
             log.warning("%s %s: %d PAD file(s) skipped, raw data kept", sc.name, month, len(skipped))
         elif not keep_raw:
             for f in files:                                  # only PAD files; plasma raw data is untouched
+                if f in getattr(sc, "_pad_keep", ()):        # solo MAG that was there before
+                    continue
                 try:
                     os.remove(f)
                 except OSError as exc:
@@ -612,6 +702,10 @@ def process_month(sc, month: str, cadences=(), overwrite=False, keep_raw=False, 
 
     cadences = [c for c in cadences if c is not None]
     for cad in cadences:
+        if cad == 'min':
+            cad = None
+        if cad is None:
+            continue
         cad_path = path(sc.name, month, cad)
         if overwrite or not cad_path.exists():
             if None not in products:
@@ -622,6 +716,8 @@ def process_month(sc, month: str, cadences=(), overwrite=False, keep_raw=False, 
             storage.save(products[cad][0], cad_path, meta_c)
     if load:
         for cad in [None, *cadences]:
+            if cad == 'min':
+                cad = None
             p = path(sc.name, month, cad)
             if cad not in products and p.exists():
                 products[cad] = (storage.read(p), storage.read_meta(p))

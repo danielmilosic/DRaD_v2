@@ -80,6 +80,10 @@ def plot_timeseries_pad(df, pad=None):
         pt, pa, z = pad
         with np.errstate(divide='ignore', invalid='ignore'):
             logz = np.where(z > 0, np.log10(z), np.nan)
+        finite = logz[np.isfinite(logz)]
+        if finite.size:                                      # skip if there is no valid data
+            lo, hi = np.percentile(finite, [0.5, 99.5])      # outlier limits
+            logz = np.where((logz >= lo) & (logz <= hi), logz, np.nan)
         mesh = ax[6].pcolormesh(pt.values, pa, logz.T, shading='auto', cmap='viridis', rasterized=True)
         ax[6].set_ylim(0, 180)
         ax[6].set_ylabel('PA [deg]')
@@ -107,7 +111,7 @@ def _plot(sc, month, products: dict, native, pads: dict | None = None):
     import matplotlib.pyplot as plt
 
     cad = config.PLOT_CADENCE
-    cad = None
+    #cad = None
     df = products.get(cad)
     if df is None:
         p = storage.path(sc.name, month, cad)
@@ -137,6 +141,7 @@ def process_month(sc, month: str, cadences, overwrite=False, keep_raw=False, plo
         return "before_mission"
 
     native_path = storage.path(sc.name, month, None)
+    delete_raw = False                  # done after the PAD step, which may need the same files (solo MAG)
     if overwrite or not native_path.exists():
         sc.download(month)
         native = sc.reduce(month, None)
@@ -147,21 +152,25 @@ def process_month(sc, month: str, cadences, overwrite=False, keep_raw=False, plo
         elif sc.skipped:
             log.warning("%s %s: %d file(s) skipped, raw data kept", sc.name, month, len(sc.skipped))
         elif not keep_raw:
-            sc.delete_raw(month)
+            delete_raw = True
     else:
         log.info("%s %s: native product exists, reusing", sc.name, month)
         native = storage.read(native_path)
 
     products = {None: native}
     for cad in cadences:
+        if cad == 'min':
+            cad = None
         if cad is None:
             continue
         target = storage.path(sc.name, month, cad)
-        if overwrite or not target.exists():
-            products[cad] = sc.rebin(native, cad, month)
+        if overwrite or not target.exists(): #SOMETHING WRONG HERE
+            products[cad] = sc.rebin(native, cad, month) #SOMETHING WRONG HERE
             storage.save(products[cad], target, sc.metadata(cad))
 
     pads = {}
+    if sc.name == 'solo': # SOLO PAD most likely not worth it
+        pad = False
     if pad:
         from . import pad as pad_mod
         if sc.name in pad_mod.SPECS:
@@ -169,6 +178,9 @@ def process_month(sc, month: str, cadences, overwrite=False, keep_raw=False, plo
                 _, pads = pad_mod.process_month(sc, month, cadences, overwrite, keep_raw, load=plot)
             except Exception:
                 log.exception("%s %s PAD failed", sc.name, month)
+
+    if delete_raw:
+        sc.delete_raw(month)
 
     if plot:
         _plot(sc, month, products, native, pads)
